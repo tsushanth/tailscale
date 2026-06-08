@@ -15,6 +15,7 @@ import (
 
 	jsonv2 "github.com/go-json-experiment/json"
 	"github.com/go-json-experiment/json/jsontext"
+	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/opt"
 	"tailscale.com/util/mak"
@@ -145,16 +146,21 @@ func (t *Target) MarshalText() ([]byte, error) {
 	return []byte(out), nil
 }
 
-func LoadServicesConfig(filename string, forService string) (*ServicesConfigFile, error) {
+// LoadServeConfigFile loads a serve config file, returning it as a declarative
+// Services configuration file (scf) if it has a top-level "version" field, or
+// else as a legacy raw ipn.ServeConfig (legacy) such as "tailscale serve status
+// --json" emits. Exactly one of scf or legacy is non-nil when err is nil.
+// forService is used only for the Services configuration file format.
+func LoadServeConfigFile(filename string, forService string) (scf *ServicesConfigFile, legacy *ipn.ServeConfig, err error) {
 	data, err := os.ReadFile(filename)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var json []byte
 	if hujsonStandardize != nil {
 		json, err = hujsonStandardize(data)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	} else {
 		json = data
@@ -163,15 +169,39 @@ func LoadServicesConfig(filename string, forService string) (*ServicesConfigFile
 		Version string `json:"version"`
 	}
 	if err = jsonv2.Unmarshal(json, &ver); err != nil {
-		return nil, fmt.Errorf("could not parse config file version: %w", err)
+		return nil, nil, fmt.Errorf("could not parse config file version: %w", err)
 	}
-	switch ver.Version {
-	case "":
-		return nil, errors.New("config file must have \"version\" field")
-	case "0.0.1":
-		return loadConfigV0(json, forService)
+	if ver.Version == "" {
+		// No "version" field. This is either the legacy raw ipn.ServeConfig
+		// (e.g. "tailscale serve status --json" output, which set-config still
+		// accepts) or a Services configuration file whose required "version"
+		// field was omitted. Distinguish them by the Services config format's
+		// lowercase "services"/"endpoints" keys, which never appear in a raw
+		// ServeConfig: it uses capitalized "Services" and has no "endpoints"
+		// key, and jsonv2 matches case-sensitively. Without this check a
+		// version-less Services config file would parse as an empty
+		// ServeConfig and silently wipe the existing config.
+		var probe struct {
+			Services  jsontext.Value `json:"services"`
+			Endpoints jsontext.Value `json:"endpoints"`
+		}
+		if err := jsonv2.Unmarshal(json, &probe); err == nil &&
+			(len(probe.Services) > 0 || len(probe.Endpoints) > 0) {
+			return nil, nil, errors.New(`config file looks like a Services configuration file but is missing the required "version" field`)
+		}
+		// Legacy raw ipn.ServeConfig: parse leniently (like set-raw and
+		// TS_SERVE_CONFIG) so "serve status --json" round-trips keep working.
+		legacy = new(ipn.ServeConfig)
+		if err := jsonv2.Unmarshal(json, legacy); err != nil {
+			return nil, nil, fmt.Errorf("could not parse serve config: %w", err)
+		}
+		return nil, legacy, nil
 	}
-	return nil, fmt.Errorf("unsupported config file version %q", ver.Version)
+	if ver.Version != "0.0.1" {
+		return nil, nil, fmt.Errorf("unsupported config file version %q", ver.Version)
+	}
+	scf, err = loadConfigV0(json, forService)
+	return scf, nil, err
 }
 
 func loadConfigV0(json []byte, forService string) (*ServicesConfigFile, error) {
