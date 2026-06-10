@@ -21,6 +21,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/peterbourgon/ff/v3/ffcli"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/conffile"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/views"
@@ -2360,4 +2361,236 @@ func exactErrMsg(want error) func(error) string {
 func ptrToReadOnlySlice[T any](s []T) *views.Slice[T] {
 	vs := views.SliceOf(s)
 	return &vs
+}
+
+// TestServeConfigRoundTripFrontProto verifies that get-config / set-config
+// preserve the front-end (listener) protocol of a Service web handler. A
+// service fronted by HTTPS that proxies to a plain-HTTP backend must round-trip
+// as HTTPS rather than collapsing to HTTP. Regression test for #18381.
+func TestServeConfigRoundTripFrontProto(t *testing.T) {
+	const svc = tailcfg.ServiceName("svc:awesome")
+	const sni = "awesome.test.ts.net"
+
+	tests := []struct {
+		name         string
+		https        bool     // front-end is HTTPS (else HTTP)
+		port         uint16   // service port
+		proxy        string   // backend proxy stored in the handler
+		wantContains []string // substrings expected in the exported endpoint JSON
+	}{
+		{
+			// The #18381 case: HTTPS listener, plain-HTTP backend. Exported as
+			// the shorthand string with the front-end scheme.
+			name:         "https-front-http-backend",
+			https:        true,
+			port:         443,
+			proxy:        "http://127.0.0.1:30123",
+			wantContains: []string{`"tcp:443": "https://127.0.0.1:30123"`},
+		},
+		{
+			name:         "http-front-http-backend",
+			https:        false,
+			port:         80,
+			proxy:        "http://127.0.0.1:30123",
+			wantContains: []string{`"tcp:80": "http://127.0.0.1:30123"`},
+		},
+		{
+			// HTTPS listener proxying to a TLS backend: the backend scheme
+			// differs from the front-end default, so it round-trips via the
+			// object form rather than being downgraded to plain HTTP.
+			name:         "https-front-https-backend",
+			https:        true,
+			port:         443,
+			proxy:        "https://127.0.0.1:8443",
+			wantContains: []string{`"front": "https"`, `"backend": "https://127.0.0.1:8443"`},
+		},
+		{
+			// HTTPS listener proxying to a TLS backend with an untrusted cert.
+			name:         "https-front-https-insecure-backend",
+			https:        true,
+			port:         443,
+			proxy:        "https+insecure://127.0.0.1:8443",
+			wantContains: []string{`"tcp:443": "https+insecure://127.0.0.1:8443"`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			webKey := ipn.HostPort(fmt.Sprintf("%s:%d", sni, tt.port))
+			initial := &ipn.ServeConfig{
+				Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+					svc: {
+						TCP: map[uint16]*ipn.TCPPortHandler{
+							tt.port: {HTTP: !tt.https, HTTPS: tt.https},
+						},
+						Web: map[ipn.HostPort]*ipn.WebServerConfig{
+							webKey: {Handlers: map[string]*ipn.HTTPHandler{
+								"/": {Proxy: tt.proxy},
+							}},
+						},
+					},
+				},
+			}
+
+			lc := &fakeLocalServeClient{
+				config: initial,
+				prefs:  &ipn.Prefs{AdvertiseServices: []string{svc.String()}},
+			}
+
+			// Export with get-config --all.
+			var stdout bytes.Buffer
+			getEnv := &serveEnv{lc: lc, allServices: true, testStdout: &stdout}
+			if err := getEnv.runServeGetConfig(context.Background(), nil); err != nil {
+				t.Fatalf("runServeGetConfig: %v", err)
+			}
+			got := stdout.String()
+			for _, want := range tt.wantContains {
+				if !strings.Contains(got, want) {
+					t.Fatalf("exported config = %s\nwant substring %q", got, want)
+				}
+			}
+
+			// Round-trip it back through set-config --all.
+			dir := t.TempDir()
+			file := filepath.Join(dir, "services.json")
+			if err := os.WriteFile(file, stdout.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			// SetServeConfig replaces lc.config; start from a clean slate so the
+			// resulting config reflects only the import.
+			lc.config = &ipn.ServeConfig{}
+			setEnv := &serveEnv{lc: lc, allServices: true}
+			if err := setEnv.runServeSetConfig(context.Background(), []string{file}); err != nil {
+				t.Fatalf("runServeSetConfig: %v", err)
+			}
+
+			svcCfg := lc.config.Services[svc]
+			if svcCfg == nil {
+				t.Fatalf("service %q missing after import; config=%+v", svc, lc.config)
+			}
+			th := svcCfg.TCP[tt.port]
+			if th == nil {
+				t.Fatalf("no TCP handler on port %d after import; config=%+v", tt.port, svcCfg)
+			}
+			if th.HTTPS != tt.https || th.HTTP != !tt.https {
+				t.Errorf("after round-trip port %d: HTTP=%v HTTPS=%v; want HTTP=%v HTTPS=%v",
+					tt.port, th.HTTP, th.HTTPS, !tt.https, tt.https)
+			}
+			// The backend proxy must round-trip losslessly, preserving its
+			// scheme (http / https / https+insecure).
+			if h := svcCfg.Web[webKey].Handlers["/"]; h.Proxy != tt.proxy {
+				t.Errorf("after round-trip: backend proxy = %q; want %q", h.Proxy, tt.proxy)
+			}
+		})
+	}
+}
+
+// TestServeTypeFromConfString locks the front-end-protocol -> serveType mapping
+// that runServeSetConfig relies on. The ok=false cases cover the branch that
+// rejects an unmapped front protocol (serve_v2.go) instead of silently applying
+// the zero serveType. Every protocol accepted by conffile.validFront must map
+// here with ok=true, or that "unsupported front-end protocol" guard would
+// reject a config the parser considers valid.
+func TestServeTypeFromConfString(t *testing.T) {
+	tests := []struct {
+		in     conffile.ServiceProtocol
+		want   serveType
+		wantOk bool
+	}{
+		{conffile.ProtoHTTP, serveTypeHTTP, true},
+		{conffile.ProtoHTTPS, serveTypeHTTPS, true},
+		{conffile.ProtoHTTPSInsecure, serveTypeHTTPS, true},
+		{conffile.ProtoFile, serveTypeHTTPS, true},
+		{conffile.ProtoTCP, serveTypeTCP, true},
+		{conffile.ProtoTLSTerminatedTCP, serveTypeTLSTerminatedTCP, true},
+		{conffile.ProtoTUN, serveTypeTUN, true},
+		{conffile.ServiceProtocol("bogus"), -1, false},
+		{conffile.ServiceProtocol(""), -1, false},
+	}
+	for _, tt := range tests {
+		got, ok := serveTypeFromConfString(tt.in)
+		if got != tt.want || ok != tt.wantOk {
+			t.Errorf("serveTypeFromConfString(%q) = (%v, %v); want (%v, %v)",
+				tt.in, got, ok, tt.want, tt.wantOk)
+		}
+	}
+}
+
+// TestServeSetConfigRejectsBadFront verifies that a Service endpoint with an
+// unknown front-end protocol is rejected rather than silently misapplied. The
+// object form is parsed by conffile, so the rejection currently happens at
+// parse time; the explicit serveTypeFromConfString guard in runServeSetConfig
+// is defense-in-depth for that same invariant.
+func TestServeSetConfigRejectsBadFront(t *testing.T) {
+	const config = `{
+		"version": "0.0.1",
+		"services": {
+			"svc:awesome": {
+				"endpoints": {
+					"tcp:443": {"front": "bogus", "backend": "http://127.0.0.1:80"}
+				}
+			}
+		}
+	}`
+	dir := t.TempDir()
+	file := filepath.Join(dir, "services.json")
+	if err := os.WriteFile(file, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lc := &fakeLocalServeClient{config: &ipn.ServeConfig{}, prefs: &ipn.Prefs{}}
+	setEnv := &serveEnv{lc: lc, allServices: true}
+	err := setEnv.runServeSetConfig(context.Background(), []string{file})
+	if err == nil {
+		t.Fatal("runServeSetConfig succeeded; want error for bogus front protocol")
+	}
+	if !strings.Contains(err.Error(), "bogus") {
+		t.Errorf("error = %v; want it to mention the bad protocol %q", err, "bogus")
+	}
+}
+
+// TestServeGetConfigRejectsUnrepresentableHandler verifies that get-config
+// fails loudly when a service root handler has no representation in the config
+// file format (Text/Redirect), rather than silently emitting an endpoint-less
+// service that would lose the handler on round-trip.
+func TestServeGetConfigRejectsUnrepresentableHandler(t *testing.T) {
+	const svc = tailcfg.ServiceName("svc:awesome")
+	const sni = "awesome.test.ts.net"
+	webKey := ipn.HostPort(fmt.Sprintf("%s:443", sni))
+
+	tests := []struct {
+		name     string
+		handler  *ipn.HTTPHandler
+		wantText string
+	}{
+		{"text", &ipn.HTTPHandler{Text: "hello"}, "text"},
+		{"redirect", &ipn.HTTPHandler{Redirect: "https://elsewhere.test.ts.net/"}, "redirect"},
+		{"unix-proxy", &ipn.HTTPHandler{Proxy: "unix:/run/app.sock"}, "unix"},
+		{"unsupported-scheme-proxy", &ipn.HTTPHandler{Proxy: "tcp://127.0.0.1:22"}, "scheme"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lc := &fakeLocalServeClient{
+				config: &ipn.ServeConfig{
+					Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+						svc: {
+							TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+							Web: map[ipn.HostPort]*ipn.WebServerConfig{
+								webKey: {Handlers: map[string]*ipn.HTTPHandler{"/": tt.handler}},
+							},
+						},
+					},
+				},
+				prefs: &ipn.Prefs{AdvertiseServices: []string{svc.String()}},
+			}
+			var stdout bytes.Buffer
+			getEnv := &serveEnv{lc: lc, allServices: true, testStdout: &stdout}
+			err := getEnv.runServeGetConfig(context.Background(), nil)
+			if err == nil {
+				t.Fatalf("runServeGetConfig succeeded; want error for %s handler. output=%s", tt.name, stdout.String())
+			}
+			if !strings.Contains(err.Error(), tt.wantText) {
+				t.Errorf("error = %v; want it to mention %q", err, tt.wantText)
+			}
+		})
+	}
 }
