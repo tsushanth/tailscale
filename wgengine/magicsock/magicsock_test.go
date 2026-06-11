@@ -2377,14 +2377,14 @@ func TestIsWireGuardOnlyPeer(t *testing.T) {
 	wgkey := key.NewNode()
 	wgaip := netip.MustParsePrefix("100.222.111.222/32")
 
-	uapi := fmt.Sprintf("private_key=%s\npublic_key=%s\nallowed_ip=%s\n\n",
-		wgkey.UntypedHexString(), tskey.Public().UntypedHexString(), tsaip.String())
+	m := newMagicStackWithKey(t, t.Logf, localhostListener{}, derpMap, tskey)
+	defer m.Close()
+
+	uapi := fmt.Sprintf("private_key=%s\npublic_key=%s\nallowed_ip=%s\nendpoint=127.0.0.1:%d\n\n",
+		wgkey.UntypedHexString(), tskey.Public().UntypedHexString(), tsaip.String(), m.conn.LocalPort())
 	wgdev, wgtun, port := newWireguard(t, uapi, []netip.Prefix{wgaip})
 	defer wgdev.Close()
 	wgEp := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
-
-	m := newMagicStackWithKey(t, t.Logf, localhostListener{}, derpMap, tskey)
-	defer m.Close()
 
 	nm := &netmap.NetworkMap{
 		NodeKey: m.privateKey.Public(),
@@ -2437,14 +2437,14 @@ func TestIsWireGuardOnlyPeerWithMasquerade(t *testing.T) {
 	// the ip that the wireguard peer has in allowed ips and expects as a masq source
 	masqip := netip.MustParsePrefix("10.64.0.2/32")
 
-	uapi := fmt.Sprintf("private_key=%s\npublic_key=%s\nallowed_ip=%s\n\n",
-		wgkey.UntypedHexString(), tskey.Public().UntypedHexString(), masqip.String())
+	m := newMagicStackWithKey(t, t.Logf, localhostListener{}, derpMap, tskey)
+	defer m.Close()
+
+	uapi := fmt.Sprintf("private_key=%s\npublic_key=%s\nallowed_ip=%s\nendpoint=127.0.0.1:%d\n\n",
+		wgkey.UntypedHexString(), tskey.Public().UntypedHexString(), masqip.String(), m.conn.LocalPort())
 	wgdev, wgtun, port := newWireguard(t, uapi, []netip.Prefix{wgaip})
 	defer wgdev.Close()
 	wgEp := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
-
-	m := newMagicStackWithKey(t, t.Logf, localhostListener{}, derpMap, tskey)
-	defer m.Close()
 
 	nm := &netmap.NetworkMap{
 		NodeKey: m.privateKey.Public(),
